@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "PANGID CORPORATION — AI OFFICE, premium stylized 3D diorama virtual company",
+  "description": "PANGID CORPORATION \u00e2\u20ac\u201d AI OFFICE, premium stylized 3D diorama virtual company",
   "scripts": {
     "dev": "bun run scripts/dev.ts",
     "dev:web": "bun x vite",
@@ -11,7 +11,8 @@
     "build": "bun run scripts/build.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "start": "bun run build && bun run server/index.ts"
+    "start": "bun run build && bun run server/index.ts",
+    "start:api": "bun server/index.ts"
   },
   "dependencies": {
     "@react-three/fiber": "8.17.10",

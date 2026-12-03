@@ -68,11 +68,22 @@ import { startCommand, startMeeting } from './orchestrator';
 const PORT = Number(process.env.PANGID_PORT ?? process.env.PIXEL_PORT ?? 8787);
 const DIST = path.resolve(import.meta.dir, '..', 'dist');
 
-const CORS: Record<string, string> = {
-  'access-control-allow-origin': 'http://127.0.0.1:5173',
-  'access-control-allow-headers': 'content-type',
-  'access-control-allow-methods': 'GET,POST,PATCH,DELETE,OPTIONS',
-};
+// Origin yang diizinkan untuk CORS. Set env CORS_ORIGIN (pisahkan dengan koma) untuk production frontend.
+const ALLOWED_ORIGINS = (process.env.CORS_ORIGIN ?? 'http://127.0.0.1:5173,http://localhost:5173')
+  .split(',')
+  .map((value) => value.trim())
+  .filter(Boolean);
+
+function corsHeaders(requestOrigin: string | null): Record<string, string> {
+  const origin =
+    requestOrigin && ALLOWED_ORIGINS.includes(requestOrigin) ? requestOrigin : (ALLOWED_ORIGINS[0] ?? '*');
+  return {
+    'access-control-allow-origin': origin,
+    'access-control-allow-headers': 'content-type',
+    'access-control-allow-methods': 'GET,POST,PATCH,DELETE,OPTIONS',
+    vary: 'Origin',
+  };
+}
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -237,6 +248,9 @@ const server = Bun.serve({
     const url = new URL(req.url);
     const pathname = url.pathname;
 
+    const requestOrigin = req.headers.get('origin');
+    const CORS = corsHeaders(requestOrigin);
+
     if (req.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS });
     }
@@ -249,7 +263,9 @@ const server = Bun.serve({
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         console.error('[api]', pathname, message);
-        return err(message, 500, 'server_error');
+        const response = err(message, 500, 'server_error');
+        for (const [k, v] of Object.entries(CORS)) response.headers.set(k, v);
+        return response;
       }
     }
 
