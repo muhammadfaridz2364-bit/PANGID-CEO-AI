@@ -65,7 +65,7 @@ import type { StaleDefaultRepair, StaleRepair } from './modelMatch';
 import { agentSystemPrompt } from './prompts';
 import { startCommand, startMeeting } from './orchestrator';
 
-const PORT = Number(process.env.PANGID_PORT ?? process.env.PIXEL_PORT ?? 8787);
+const PORT = Number(process.env.PORT ?? process.env.PANGID_PORT ?? process.env.PIXEL_PORT ?? 8787);
 const DIST = path.resolve(import.meta.dir, '..', 'dist');
 
 // Origin yang diizinkan untuk CORS. Set env CORS_ORIGIN (pisahkan dengan koma) untuk production frontend.
