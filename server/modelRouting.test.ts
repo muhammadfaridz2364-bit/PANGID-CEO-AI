@@ -8,13 +8,19 @@ import type { AgentId, ProviderId } from '../shared/types';
 process.env.PANGID_DB = ':memory:';
 
 const { checkStaleRouting, rankModels, repairStaleRouting, suggestAgentModel, tierOf } = await import('./modelMatch');
+// Tipe rencana perbaikan dari klien; hanya tipe, tidak ada modul runtime yang dimuat.
+type StaleRepair = import('../src/api').StaleRepair;
 const {
   db,
   getAgentConfigs,
   getLatestRoutingRun,
+  getProviderRow,
+  getSettings,
   listAgentRoutingVersions,
   newRoutingRunId,
   saveAgentConfig,
+  saveProvider,
+  saveSettings,
   undoModelMatchRun,
 } = await import('./db');
 
@@ -223,6 +229,11 @@ describe('pemeriksaan routing usang', () => {
   // Mulai dari routing kosong supaya hasil tidak bergantung pada test sebelumnya.
   const resetRouting = () => {
     for (const agentId of ALL_AGENTS) saveAgentConfig(agentId, { provider: null, model: '' });
+    // Kembalikan keadaan provider & pengaturan ke awal agar test tidak bergantung urutan.
+    saveProvider('gemini', { model: '' });
+    saveSettings({ activeProvider: 'gemini', activeModel: 'gemini-3.8-flash' });
+    db.run('DELETE FROM agent_routing_history');
+    db.run('DELETE FROM routing_run_provider_defaults');
   };
 
   const live = (byProvider: Record<string, string[] | Error>) => async (provider: ProviderId) => {
@@ -282,6 +293,20 @@ describe('pemeriksaan routing usang', () => {
     expect(report.skipped).toBe(1);
   });
 
+  test('model yang ada di daftar live dilaporkan terkonfirmasi, bukan usang', async () => {
+    resetRouting();
+    saveAgentConfig('nova', { provider: 'gemini', model: 'gemini-4.0-flash' });
+    saveAgentConfig('kai', { provider: 'gemini', model: 'gemini-2.5-flash' });
+
+    const report = await checkStaleRouting(live({ gemini: ['gemini-4.0-flash', 'gemini-3.8-flash'] }));
+
+    // Daftar tersimpan provider bisa masih versi lama dan belum memuat gemini-4.0-flash; daftar live
+    // dari API key yang menentukan, jadi model itu dilaporkan terkonfirmasi agar UI tidak menandainya
+    // sebagai routing menggantung.
+    expect(report.confirmed).toEqual([{ agentId: 'nova', provider: 'gemini', model: 'gemini-4.0-flash' }]);
+    expect(report.stale.map((s) => s.agentId)).toEqual(['kai']);
+  });
+
   test('model default provider yang hilang ikut ditandai beserta penggantinya', async () => {
     resetRouting();
     saveAgentConfig('nova', { provider: 'gemini', model: 'gemini-3.7-flash' });
@@ -326,21 +351,162 @@ describe('pemeriksaan routing usang', () => {
     expect(novaUndone.model).toBe('gemini-9.9-flash');
   });
 
-  test('perbaiki semua juga menangani model default usang sebagai satu paket', async () => {
+  test('perbaiki model default mengganti default provider tanpa mem-pin agent', async () => {
     resetRouting();
+    const settingsBefore = getSettings();
+    const providerModelBefore = getProviderRow('gemini')!.model;
 
-    const { runId, repaired } = await repairStaleRouting(live({ gemini: ['gemini-3.7-flash'] }));
+    const result = await repairStaleRouting(live({ gemini: ['gemini-3.7-flash'] }));
 
-    expect(repaired).toBe(ALL_AGENTS.length);
-    expect(runId).not.toBeNull();
-    // Agent yang tadinya mengikuti default kini dipin ke model pengganti.
-    const kaiAfter = getAgentConfigs().find((config) => config.agentId === 'kai')!;
-    expect(kaiAfter.model).toBe('gemini-3.7-flash');
+    // Tidak ada routing agent yang ditulis: agent tanpa model sendiri tetap mengikuti default.
+    expect(result.repaired).toBe(0);
+    expect(result.defaultsRepaired).toBe(1);
+    expect(result.defaults).toEqual([{ provider: 'gemini', model: 'gemini-3.7-flash' }]);
+    expect(result.runId).not.toBeNull();
+    expect(getAgentConfigs().find((config) => config.agentId === 'kai')).toMatchObject({
+      provider: null,
+      model: '',
+    });
 
-    const undo = undoModelMatchRun(runId!);
-    expect(undo.restored).toHaveLength(ALL_AGENTS.length);
-    const kaiUndone = getAgentConfigs().find((config) => config.agentId === 'kai')!;
-    expect(kaiUndone.provider).toBeNull();
-    expect(kaiUndone.model).toBe('');
+    // Default provider ikut berganti, termasuk model aktif, sehingga agent benar-benar memakainya.
+    expect(getProviderRow('gemini')!.model).toBe('gemini-3.7-flash');
+    expect(getSettings().activeModel).toBe('gemini-3.7-flash');
+    const recheck = await checkStaleRouting(live({ gemini: ['gemini-3.7-flash'] }));
+    expect(recheck.stale).toEqual([]);
+    expect(recheck.staleDefaults).toEqual([]);
+
+    // Perubahan default tercatat dalam paket yang sama, bukan paket tanpa isi.
+    expect(getLatestRoutingRun()).toMatchObject({ runId: result.runId, total: 1, applicable: 1 });
+
+    const undo = undoModelMatchRun(result.runId!);
+    expect(undo.defaultsRestored).toEqual(['gemini']);
+    expect(undo.defaultsSkipped).toEqual([]);
+    expect(undo.restored).toEqual([]);
+    expect(getProviderRow('gemini')!.model).toBe(providerModelBefore);
+    expect(getSettings().activeModel).toBe(settingsBefore.activeModel);
+    // Agent tetap mengikuti default, bukan menyimpan provider/model hasil perbaikan.
+    expect(getAgentConfigs().find((config) => config.agentId === 'kai')).toMatchObject({
+      provider: null,
+      model: '',
+    });
+  });
+
+  test('perbaiki satu agent memakai saran live walau model default juga usang', async () => {
+    resetRouting();
+    // Dua masalah sekaligus: NOVA memakai model yang sudah hilang, dan model default Gemini juga
+    // hilang sehingga 9 agent lain mengikutinya.
+    saveAgentConfig('nova', { provider: 'gemini', model: 'gemini-9.9-flash' });
+    const stale = live({ gemini: ['gemini-3.7-flash', 'gemini-3.6-flash'] });
+
+    const single = await repairStaleRouting(stale, { agentId: 'nova' });
+
+    expect(single.repaired).toBe(1);
+    expect(single.repairs).toEqual([{ agentId: 'nova', provider: 'gemini', model: 'gemini-3.7-flash' }]);
+    // Diganti ke saran live, bukan dikosongkan sehingga jatuh ke model default yang usang.
+    expect(getAgentConfigs().find((config) => config.agentId === 'nova')).toMatchObject({
+      provider: 'gemini',
+      model: 'gemini-3.7-flash',
+    });
+    // Agent yang mengikuti model default tidak ikut berubah oleh perbaikan satu agent.
+    expect(getAgentConfigs().find((config) => config.agentId === 'kai')).toMatchObject({
+      provider: null,
+      model: '',
+    });
+
+    // Model default ditangani "Perbaiki semua" dengan mengganti default provider, bukan mem-pin agent.
+    const rest = await repairStaleRouting(stale);
+    expect(rest.repaired).toBe(0);
+    expect(rest.defaultsRepaired).toBe(1);
+    expect(rest.defaults).toEqual([{ provider: 'gemini', model: 'gemini-3.7-flash' }]);
+    expect(getAgentConfigs().find((config) => config.agentId === 'kai')).toMatchObject({
+      provider: null,
+      model: '',
+    });
+
+    const undoBulk = undoModelMatchRun(rest.runId!);
+    expect(undoBulk.restored).toEqual([]);
+    expect(undoBulk.defaultsRestored).toEqual(['gemini']);
+    // NOVA tidak termasuk paket itu, jadi tetap memakai model pengganti.
+    expect(getAgentConfigs().find((config) => config.agentId === 'nova')!.model).toBe('gemini-3.7-flash');
+
+    const undoSingle = undoModelMatchRun(single.runId!);
+    expect(undoSingle.restored).toEqual(['nova']);
+    expect(getAgentConfigs().find((config) => config.agentId === 'nova')!.model).toBe('gemini-9.9-flash');
+  });
+
+  test('rencana yang disetujui diterapkan apa adanya walau daftar live berubah', async () => {
+    resetRouting();
+    saveAgentConfig('nova', { provider: 'gemini', model: 'gemini-9.9-flash' });
+
+    // Pratinjau: daftar live saat itu menyarankan gemini-3.8-flash (versi terbaru di daftar).
+    const preview = await checkStaleRouting(live({ gemini: ['gemini-3.7-flash', 'gemini-3.8-flash'] }));
+    const plan: StaleRepair[] = preview.stale.map((entry) => ({
+      agentId: entry.agentId,
+      provider: entry.provider,
+      model: entry.suggestion,
+    }));
+    expect(plan).toEqual([{ agentId: 'nova', provider: 'gemini', model: 'gemini-3.8-flash' }]);
+
+    // Daftar live berubah sesudah pratinjau: saran lama hilang dan saran baru akan berbeda.
+    let fetched = 0;
+    const changedLive = async () => {
+      fetched += 1;
+      return ['gemini-3.6-flash'];
+    };
+
+    const applied = await repairStaleRouting(changedLive, { plan: { agents: plan, defaults: [] } });
+
+    // Daftar live tidak diminta ulang: paket yang diterapkan sama dengan yang disetujui.
+    expect(fetched).toBe(0);
+    expect(applied.repaired).toBe(1);
+    expect(applied.repairs).toEqual(plan);
+    expect(getAgentConfigs().find((config) => config.agentId === 'nova')).toMatchObject({
+      provider: 'gemini',
+      model: 'gemini-3.8-flash',
+    });
+
+    const undo = undoModelMatchRun(applied.runId!);
+    expect(undo.restored).toEqual(['nova']);
+    expect(getAgentConfigs().find((config) => config.agentId === 'nova')!.model).toBe('gemini-9.9-flash');
+  });
+
+  test('paket perbaikan disimpan utuh atau tidak sama sekali', async () => {
+    resetRouting();
+    saveAgentConfig('nova', { provider: 'gemini', model: 'gemini-9.9-flash' });
+
+    // Entri kedua tidak valid; perubahan entri pertama yang sudah ditulis harus ikut dibatalkan.
+    const plan: StaleRepair[] = [
+      { agentId: 'nova', provider: 'gemini', model: 'gemini-3.7-flash' },
+      { agentId: 'ghost' as AgentId, provider: 'gemini', model: 'gemini-3.7-flash' },
+    ];
+
+    let message = '';
+    try {
+      await repairStaleRouting(live({}), { plan: { agents: plan, defaults: [] } });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(message).toContain('ghost');
+    expect(getAgentConfigs().find((config) => config.agentId === 'nova')).toMatchObject({
+      provider: 'gemini',
+      model: 'gemini-9.9-flash',
+    });
+    // Riwayat juga tidak menyimpan versi dari paket yang gagal.
+    expect(listAgentRoutingVersions('nova')[0].model).toBe('gemini-9.9-flash');
+  });
+
+  test('tanpa model pengganti, perbaikan tidak mengosongkan routing', async () => {
+    resetRouting();
+    saveAgentConfig('nova', { provider: 'gemini', model: 'gemini-9.9-flash' });
+
+    // Provider hanya menawarkan model non-chat, jadi tidak ada pengganti yang aman.
+    const result = await repairStaleRouting(live({ gemini: ['gemini-embedding-001'] }), { agentId: 'nova' });
+
+    expect(result).toEqual({ runId: null, repaired: 0, defaultsRepaired: 0, repairs: [], defaults: [] });
+    expect(getAgentConfigs().find((config) => config.agentId === 'nova')).toMatchObject({
+      provider: 'gemini',
+      model: 'gemini-9.9-flash',
+    });
   });
 });

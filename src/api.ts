@@ -119,10 +119,35 @@ export interface StaleDefaultModel {
   suggestion: string;
 }
 
+export interface StaleRepair {
+  agentId: AgentId;
+  provider: ProviderId;
+  model: string;
+}
+
+export interface StaleDefaultRepair {
+  provider: ProviderId;
+  model: string;
+}
+
+/** Rencana perbaikan dari pratinjau: routing agent dan model default provider. */
+export interface StaleRepairPlan {
+  agents: StaleRepair[];
+  defaults: StaleDefaultRepair[];
+}
+
+export interface StaleConfirmedModel {
+  agentId: AgentId;
+  provider: ProviderId;
+  model: string;
+}
+
 export interface StaleRoutingReport {
   checkedAt: string;
   checked: number;
   stale: StaleAgentModel[];
+  /** Model agent yang sudah dipastikan ada di daftar live (daftar tersimpan bisa ketinggalan). */
+  confirmed: StaleConfirmedModel[];
   staleDefaults: StaleDefaultModel[];
   unknown: { provider: ProviderId; providerLabel: string; agents: AgentId[]; reason: string }[];
   skipped: number;
@@ -268,14 +293,25 @@ export const api = {
   /** Bandingkan model tiap agent dengan daftar model live provider yang benar-benar dipakainya. */
   checkStaleRouting: () =>
     request<StaleRoutingReport>('/api/agent-configs/stale-routing', { method: 'POST' }),
-  repairStaleRouting: () =>
+  /**
+   * `agentId` membatasi perbaikan pada satu agent; `plan` menerapkan rencana pratinjau apa adanya
+   * sehingga perubahan daftar live setelah pratinjau tidak mengubah paket yang diterapkan. Model
+   * default provider diganti di pengaturannya, bukan dengan mem-pin tiap agent.
+   */
+  repairStaleRouting: (input: { agentId?: AgentId; plan?: StaleRepairPlan } = {}) =>
     request<{
       runId: string | null;
       repaired: number;
+      defaultsRepaired: number;
+      repairs: StaleRepair[];
+      defaults: StaleDefaultRepair[];
       configs: AgentConfig[];
       providers: ProviderStatus[];
       run: { runId: string; savedAt: string; total: number; applicable: number } | null;
-    }>('/api/agent-configs/stale-repair', { method: 'POST' }),
+    }>('/api/agent-configs/stale-repair', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
   saveAgentConfig: (id: AgentId, patch: Partial<AgentConfig>, source?: AgentRoutingVersionSource) =>
     request<AgentConfig[]>(`/api/agent-configs/${id}`, {
       method: 'POST',
@@ -299,6 +335,9 @@ export const api = {
       restored: AgentId[];
       reset: AgentId[];
       skipped: { agentId: AgentId; reason: 'changed' }[];
+      /** Model default provider yang dikembalikan ke nilai sebelum perbaikan. */
+      defaultsRestored: ProviderId[];
+      defaultsSkipped: { provider: ProviderId; reason: 'changed' }[];
       configs: AgentConfig[];
       providers: ProviderStatus[];
       run: { runId: string; savedAt: string; total: number; applicable: number } | null;

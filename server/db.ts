@@ -181,6 +181,16 @@ CREATE TABLE IF NOT EXISTS agent_routing_history (
   saved_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_routing_history_agent ON agent_routing_history(agent_id, saved_at);
+CREATE TABLE IF NOT EXISTS routing_run_provider_defaults (
+  run_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  previous_model TEXT NOT NULL DEFAULT '',
+  previous_active_model TEXT NOT NULL DEFAULT '',
+  active_model_changed INTEGER NOT NULL DEFAULT 0,
+  model TEXT NOT NULL DEFAULT '',
+  saved_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, provider)
+);
 `);
 
 // Satu kali "Cocokkan model" menulis banyak agent, jadi setiap baris membawa `run_id` yang sama
@@ -822,6 +832,10 @@ export interface RoutingRunUndo {
    */
   reset: AgentId[];
   skipped: { agentId: AgentId; reason: RoutingRunSkipReason }[];
+  /** Model default provider yang dikembalikan ke nilai sebelum perbaikan. */
+  defaultsRestored: ProviderId[];
+  /** Model default yang dilewati karena sudah diubah manual sesudah perbaikan. */
+  defaultsSkipped: { provider: ProviderId; reason: RoutingRunSkipReason }[];
 }
 
 type RoutingRunRow = {
@@ -835,6 +849,65 @@ type RoutingRunRow = {
 
 export function newRoutingRunId(): string {
   return uid('run');
+}
+
+type RoutingRunProviderDefaultRow = {
+  provider: string;
+  previous_model: string;
+  previous_active_model: string;
+  active_model_changed: number;
+  model: string;
+  saved_at: string;
+};
+
+function routingRunProviderDefaults(runId: string): RoutingRunProviderDefaultRow[] {
+  return db
+    .query(
+      `SELECT provider, previous_model, previous_active_model, active_model_changed, model, saved_at
+       FROM routing_run_provider_defaults WHERE run_id = ? ORDER BY provider`,
+    )
+    .all(runId) as RoutingRunProviderDefaultRow[];
+}
+
+/**
+ * Catat perubahan model default provider dalam paket yang sama dengan routing agent, agar
+ * "Batalkan pencocokan ini" juga mengembalikan model defaultnya. Agen yang tidak punya model
+ * sendiri tetap mengikuti default, jadi perbaikan tidak menulis routing per agent.
+ */
+export function recordRunProviderDefault(
+  runId: string,
+  provider: ProviderId,
+  input: {
+    previousModel: string;
+    previousActiveModel: string;
+    activeModelChanged: boolean;
+    model: string;
+  },
+): void {
+  db.prepare(
+    `INSERT INTO routing_run_provider_defaults
+       (run_id, provider, previous_model, previous_active_model, active_model_changed, model, saved_at)
+     VALUES (?,?,?,?,?,?,?)
+     ON CONFLICT(run_id, provider) DO UPDATE SET
+       previous_model=excluded.previous_model,
+       previous_active_model=excluded.previous_active_model,
+       active_model_changed=excluded.active_model_changed,
+       model=excluded.model,
+       saved_at=excluded.saved_at`,
+  ).run(
+    runId,
+    provider,
+    input.previousModel,
+    input.previousActiveModel,
+    input.activeModelChanged ? 1 : 0,
+    input.model,
+    now(),
+  );
+}
+
+/** Apakah model default provider sekarang persis seperti yang ditulis paket itu. */
+function stillAtProviderDefaultSnapshot(row: RoutingRunProviderDefaultRow): boolean {
+  return (getProviderRow(row.provider as ProviderId)?.model ?? '') === row.model;
 }
 
 function routingRunRows(runId: string): RoutingRunRow[] {
@@ -856,20 +929,30 @@ function stillAtRunSnapshot(agentId: AgentId, row: RoutingRunRow): boolean {
   );
 }
 
-/** Paket pencocokan terakhir beserta berapa agent yang masih bisa dikembalikan. */
+/**
+ * Paket pencocokan terakhir beserta berapa perubahan yang masih bisa dikembalikan. Paket bisa
+ * hanya berisi perubahan model default provider (tanpa routing agent), jadi kedua tabel dihitung.
+ */
 export function getLatestRoutingRun(): RoutingRunStatus | null {
   const latest = db
     .query(
-      'SELECT run_id, saved_at FROM agent_routing_history WHERE run_id IS NOT NULL ORDER BY saved_at DESC, rowid DESC LIMIT 1',
+      `SELECT run_id, saved_at FROM (
+         SELECT run_id, saved_at, rowid AS rid FROM agent_routing_history WHERE run_id IS NOT NULL
+         UNION ALL
+         SELECT run_id, saved_at, rowid AS rid FROM routing_run_provider_defaults
+       ) ORDER BY saved_at DESC, rid DESC LIMIT 1`,
     )
     .get() as { run_id: string; saved_at: string } | null;
   if (!latest) return null;
   const rows = routingRunRows(latest.run_id);
+  const defaults = routingRunProviderDefaults(latest.run_id);
   return {
     runId: latest.run_id,
     savedAt: latest.saved_at,
-    total: rows.length,
-    applicable: rows.filter((row) => stillAtRunSnapshot(row.agent_id as AgentId, row)).length,
+    total: rows.length + defaults.length,
+    applicable:
+      rows.filter((row) => stillAtRunSnapshot(row.agent_id as AgentId, row)).length +
+      defaults.filter(stillAtProviderDefaultSnapshot).length,
   };
 }
 
@@ -880,8 +963,16 @@ export function getLatestRoutingRun(): RoutingRunStatus | null {
  */
 export function undoModelMatchRun(runId: string): RoutingRunUndo {
   const rows = routingRunRows(runId);
-  if (!rows.length) throw new Error('Paket pencocokan tidak ditemukan.');
-  const undo: RoutingRunUndo = { runId, restored: [], reset: [], skipped: [] };
+  const defaults = routingRunProviderDefaults(runId);
+  if (!rows.length && !defaults.length) throw new Error('Paket pencocokan tidak ditemukan.');
+  const undo: RoutingRunUndo = {
+    runId,
+    restored: [],
+    reset: [],
+    skipped: [],
+    defaultsRestored: [],
+    defaultsSkipped: [],
+  };
   const apply = db.transaction(() => {
     for (const row of rows) {
       const agentId = row.agent_id as AgentId;
@@ -913,6 +1004,25 @@ export function undoModelMatchRun(runId: string): RoutingRunUndo {
         'revert',
       );
       undo.restored.push(agentId);
+    }
+    // Model default provider dikembalikan hanya bila belum diubah manual sesudah perbaikan.
+    for (const row of defaults) {
+      const provider = row.provider as ProviderId;
+      if (!stillAtProviderDefaultSnapshot(row)) {
+        undo.defaultsSkipped.push({ provider, reason: 'changed' });
+        continue;
+      }
+      saveProvider(provider, { model: row.previous_model });
+      const settings = getSettings();
+      // Model aktif ikut dikembalikan bila perbaikan tadi menggantinya (provider itu default).
+      if (
+        row.active_model_changed &&
+        settings.activeProvider === provider &&
+        settings.activeModel === row.model
+      ) {
+        saveSettings({ activeModel: row.previous_active_model });
+      }
+      undo.defaultsRestored.push(provider);
     }
   });
   apply();

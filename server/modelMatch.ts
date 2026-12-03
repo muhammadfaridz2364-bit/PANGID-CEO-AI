@@ -3,16 +3,21 @@ import type { ProviderId } from '../shared/types';
 import { listModels, resolveModel } from './ai';
 import {
   buildProviderStatuses,
+  db,
   getAgentConfigs,
   getEffectiveAgentRouting,
   getProviderInfo,
   getProviderModels,
+  getProviderRow,
   getSettings,
   isAgentAutoMatched,
   markAgentAutoMatched,
   newRoutingRunId,
+  recordRunProviderDefault,
   replaceDetectedModels,
   saveAgentConfig,
+  saveProvider,
+  saveSettings,
 } from './db';
 
 type ModelNeed = 'reasoning' | 'balanced' | 'creative' | 'fast';
@@ -278,12 +283,24 @@ export interface StaleDefaultModel {
   suggestion: string;
 }
 
+export interface StaleConfirmedModel {
+  agentId: AgentId;
+  provider: ProviderId;
+  model: string;
+}
+
 export interface StaleRoutingReport {
   checkedAt: string;
   /** Model yang berhasil dibandingkan dengan daftar live: milik agent maupun model default. */
   checked: number;
   /** Model agent yang tidak ada lagi di daftar live provider yang dipakainya. */
   stale: StaleAgentModel[];
+  /**
+   * Model agent yang dibandingkan dan memang ada di daftar live. Daftar tersimpan provider bisa
+   * ketinggalan dari katalog API key-nya, jadi UI memakai daftar ini agar model tersebut tidak
+   * ditandai routing menggantung.
+   */
+  confirmed: StaleConfirmedModel[];
   /** Model default provider yang tidak ada lagi; agent tanpa model sendiri ikut mengalaminya. */
   staleDefaults: StaleDefaultModel[];
   /** Provider yang daftar live-nya gagal dimuat; agent di bawahnya belum bisa dipastikan. */
@@ -334,6 +351,7 @@ export async function checkStaleRouting(
   }
 
   const stale: StaleAgentModel[] = [];
+  const confirmed: StaleConfirmedModel[] = [];
   const staleDefaults: StaleDefaultModel[] = [];
   const unknown: StaleRoutingReport['unknown'] = [];
   let checked = 0;
@@ -345,7 +363,10 @@ export async function checkStaleRouting(
         const models = new Set(await fetchModels(provider));
         for (const agent of group.explicit) {
           checked += 1;
-          if (models.has(agent.model)) continue;
+          if (models.has(agent.model)) {
+            confirmed.push({ agentId: agent.agentId, provider, model: agent.model });
+            continue;
+          }
           stale.push({
             agentId: agent.agentId,
             name: AGENT_MAP[agent.agentId].name,
@@ -390,35 +411,137 @@ export async function checkStaleRouting(
   );
   // Urutan hasil tidak boleh bergantung pada provider mana yang lebih dulu menjawab.
   stale.sort((a, b) => a.agentId.localeCompare(b.agentId));
+  confirmed.sort((a, b) => a.agentId.localeCompare(b.agentId));
   staleDefaults.sort((a, b) => a.provider.localeCompare(b.provider));
   unknown.sort((a, b) => a.provider.localeCompare(b.provider));
-  return { checkedAt: new Date().toISOString(), checked, stale, staleDefaults, unknown, skipped };
+  return { checkedAt: new Date().toISOString(), checked, stale, confirmed, staleDefaults, unknown, skipped };
+}
+
+export interface StaleRepair {
+  agentId: AgentId;
+  provider: ProviderId;
+  /** Model pengganti dari daftar live; routing tidak pernah dikosongkan. */
+  model: string;
+}
+
+export interface StaleDefaultRepair {
+  provider: ProviderId;
+  /** Model default pengganti dari daftar live. */
+  model: string;
+}
+
+/** Rencana perbaikan yang sudah disetujui di pratinjau. */
+export interface StaleRepairPlan {
+  /** Routing agent yang dipin ke model pengganti (model agent yang sudah hilang). */
+  agents: StaleRepair[];
+  /** Model default provider yang diganti agar agent tanpa model sendiri tetap mengikuti default. */
+  defaults: StaleDefaultRepair[];
+}
+
+export interface StaleRepairResult {
+  runId: string | null;
+  /** Jumlah routing agent yang diperbaiki. */
+  repaired: number;
+  /** Jumlah model default provider yang diganti. */
+  defaultsRepaired: number;
+  /** Perubahan yang benar-benar diterapkan; kosong bila tidak ada saran live yang bisa dipakai. */
+  repairs: StaleRepair[];
+  defaults: StaleDefaultRepair[];
 }
 
 /**
- * Perbaiki semua routing usang sekaligus: agent dengan model sendiri diganti ke saran live-nya,
- * agent yang mengikuti model default provider dipin ke saran live agar perubahan bisa dibatalkan
- * sebagai satu paket. Hanya entri yang punya saran yang diperbaiki.
+ * Perbaiki routing usang: agent dengan model sendiri diganti ke saran live-nya, sedangkan model
+ * default provider yang usang diganti di pengaturan provider — agent tanpa model sendiri tetap
+ * mengikuti default, bukan dipin ke satu model. Hanya entri yang punya saran yang diperbaiki —
+ * routing tidak pernah dikosongkan, karena routing kosong justru jatuh ke model default provider
+ * yang bisa ikut usang.
+ * `agentId` membatasi perbaikan pada satu agent tanpa menyentuh agent lain (dan tanpa mengubah
+ * model default provider).
+ * `plan` adalah rencana yang sudah disetujui di pratinjau: isinya diterapkan apa adanya tanpa
+ * meminta ulang daftar live, sehingga perubahan katalog provider antara pratinjau dan penerapan
+ * tidak menghasilkan paket yang berbeda. Seluruh paket ditulis dalam satu transaksi, termasuk
+ * perubahan model default provider agar bisa dibatalkan bersama.
  */
 export async function repairStaleRouting(
   fetchModels: (provider: ProviderId) => Promise<string[]> = listModels,
-): Promise<{ runId: string | null; repaired: number }> {
-  const report = await checkStaleRouting(fetchModels);
-  const repairs: { agentId: AgentId; provider: ProviderId; model: string }[] = [];
-  for (const entry of report.stale) {
-    if (!entry.suggestion) continue;
-    repairs.push({ agentId: entry.agentId, provider: entry.provider, model: entry.suggestion });
-  }
-  for (const entry of report.staleDefaults) {
-    if (!entry.suggestion) continue;
-    for (const agentId of entry.agents) {
-      repairs.push({ agentId, provider: entry.provider, model: entry.suggestion });
+  options: { agentId?: AgentId; plan?: StaleRepairPlan } = {},
+): Promise<StaleRepairResult> {
+  const repairs: StaleRepair[] = [];
+  const defaults: StaleDefaultRepair[] = [];
+  if (options.plan) {
+    for (const repair of options.plan.agents) {
+      repairs.push({ agentId: repair.agentId, provider: repair.provider, model: repair.model });
+    }
+    for (const entry of options.plan.defaults) {
+      defaults.push({ provider: entry.provider, model: entry.model });
+    }
+  } else {
+    const report = await checkStaleRouting(fetchModels);
+    const only = options.agentId;
+    for (const entry of report.stale) {
+      if (only && entry.agentId !== only) continue;
+      if (!entry.suggestion) continue;
+      repairs.push({ agentId: entry.agentId, provider: entry.provider, model: entry.suggestion });
+    }
+    // Model default diperbaiki lewat pengaturan provider, bukan dengan mem-pin tiap agent.
+    if (!only) {
+      for (const entry of report.staleDefaults) {
+        if (!entry.suggestion) continue;
+        defaults.push({ provider: entry.provider, model: entry.suggestion });
+      }
     }
   }
-  if (!repairs.length) return { runId: null, repaired: 0 };
-  const runId = newRoutingRunId();
-  for (const repair of repairs) {
-    saveAgentConfig(repair.agentId, { provider: repair.provider, model: repair.model }, 'cleanup', runId);
+  // Model default yang sudah bernilai sama tidak dicatat sebagai perubahan paket.
+  const settings = getSettings();
+  const changedDefaults = defaults.filter((entry) => {
+    if ((getProviderRow(entry.provider)?.model ?? '') !== entry.model) return true;
+    return settings.activeProvider === entry.provider && settings.activeModel !== entry.model;
+  });
+  if (!repairs.length && !changedDefaults.length) {
+    return { runId: null, repaired: 0, defaultsRepaired: 0, repairs: [], defaults: [] };
   }
-  return { runId, repaired: repairs.length };
+  const runId = newRoutingRunId();
+  // Satu transaksi: paket tersimpan utuh atau tidak sama sekali. Entri rencana tetap divalidasi di
+  // dalamnya agar rencana yang tidak valid membatalkan seluruh paket, bukan menyisakan sebagian
+  // routing berubah tanpa paket yang bisa dibatalkan.
+  const write = db.transaction(() => {
+    const seenAgents = new Set<AgentId>();
+    for (const repair of repairs) {
+      const agent = AGENT_MAP[repair.agentId];
+      if (!agent) throw new Error(`Agent ${repair.agentId} tidak dikenal.`);
+      if (seenAgents.has(repair.agentId)) throw new Error(`${agent.name} muncul lebih dari sekali dalam paket.`);
+      if (!repair.model.trim()) throw new Error(`Model pengganti untuk ${agent.name} kosong.`);
+      seenAgents.add(repair.agentId);
+      saveAgentConfig(repair.agentId, { provider: repair.provider, model: repair.model }, 'cleanup', runId);
+    }
+    const seenProviders = new Set<ProviderId>();
+    for (const entry of changedDefaults) {
+      const before = getSettings();
+      // Provider default dipakai sebagai patokan agent; ubah defaultnya agar agent ikut berganti.
+      const provider = getProviderInfo(entry.provider);
+      if (!getProviderRow(entry.provider)) throw new Error(`Provider ${entry.provider} tidak ditemukan.`);
+      if (seenProviders.has(entry.provider)) {
+        throw new Error(`Model default ${provider?.label ?? entry.provider} muncul lebih dari sekali dalam paket.`);
+      }
+      if (!entry.model.trim()) throw new Error(`Model default ${provider?.label ?? entry.provider} kosong.`);
+      seenProviders.add(entry.provider);
+      const activeModelChanged = before.activeProvider === entry.provider && before.activeModel !== entry.model;
+      recordRunProviderDefault(runId, entry.provider, {
+        previousModel: getProviderRow(entry.provider)?.model ?? '',
+        previousActiveModel: before.activeModel,
+        activeModelChanged,
+        model: entry.model,
+      });
+      saveProvider(entry.provider, { model: entry.model });
+      if (activeModelChanged) saveSettings({ activeModel: entry.model });
+    }
+  });
+  write();
+  return {
+    runId,
+    repaired: repairs.length,
+    defaultsRepaired: changedDefaults.length,
+    repairs,
+    defaults: changedDefaults,
+  };
 }

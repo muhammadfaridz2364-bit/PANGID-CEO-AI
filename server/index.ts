@@ -61,6 +61,7 @@ import {
 } from './db';
 import { AIError, callAI, listModels, resolveApiKey, testConnection } from './ai';
 import { autoMatchAgentModels, checkStaleRouting, matchAgentModels, previewAgentModels, repairStaleRouting } from './modelMatch';
+import type { StaleDefaultRepair, StaleRepair } from './modelMatch';
 import { agentSystemPrompt } from './prompts';
 import { startCommand, startMeeting } from './orchestrator';
 
@@ -839,15 +840,63 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
     }
   }
 
-  // --- Perbaiki semua routing usang sekaligus, bisa dibatalkan sebagai satu paket ---
+  // --- Perbaiki routing usang, bisa dibatalkan sebagai satu paket ---
+  // Tanpa `agentId`: semua agent yang usang. Dengan `agentId`: hanya agent itu, memakai saran
+  // model live yang sama sehingga routing tidak dikosongkan ke model default yang mungkin usang.
   if (pathname === '/api/agent-configs/stale-repair' && method === 'POST') {
     try {
-      const result = await repairStaleRouting();
-      if (result.repaired) {
+      const body = await readBody<{
+        agentId?: AgentId;
+        plan?: {
+          agents?: { agentId?: string; provider?: string; model?: string }[];
+          defaults?: { provider?: string; model?: string }[];
+        };
+      }>(req);
+      if (body.agentId != null && !AGENT_MAP_DB[body.agentId]) {
+        return err('Agent tidak ditemukan.', 404);
+      }
+      // Rencana pratinjau diterapkan apa adanya (tanpa memeriksa ulang daftar live). Bentuknya
+      // divalidasi di sini agar payload yang tidak lengkap ditolak sebelum routing disentuh.
+      let plan: { agents: StaleRepair[]; defaults: StaleDefaultRepair[] } | undefined;
+      if (body.plan !== undefined) {
+        if (typeof body.plan !== 'object' || body.plan === null) return err('Rencana perbaikan tidak valid.');
+        if (body.plan.agents !== undefined && !Array.isArray(body.plan.agents)) {
+          return err('Daftar perbaikan agent tidak valid.');
+        }
+        if (body.plan.defaults !== undefined && !Array.isArray(body.plan.defaults)) {
+          return err('Daftar perbaikan model default tidak valid.');
+        }
+        plan = { agents: [], defaults: [] };
+        for (const row of body.plan.agents ?? []) {
+          const agentId = row?.agentId as AgentId | undefined;
+          if (!agentId || !AGENT_MAP_DB[agentId]) return err('Agent tidak ditemukan.', 404);
+          if (!row?.provider || !getProviderRow(row.provider as ProviderId)) {
+            return err('Provider untuk agent tidak ditemukan.');
+          }
+          if (!row?.model) return err('Model pengganti tidak boleh kosong.');
+          plan.agents.push({ agentId, provider: row.provider as ProviderId, model: row.model });
+        }
+        for (const row of body.plan.defaults ?? []) {
+          if (!row?.provider || !getProviderRow(row.provider as ProviderId)) {
+            return err('Provider untuk model default tidak ditemukan.');
+          }
+          if (!row?.model) return err('Model default pengganti tidak boleh kosong.');
+          plan.defaults.push({ provider: row.provider as ProviderId, model: row.model });
+        }
+      }
+      const result = await repairStaleRouting(
+        listModels,
+        plan ? { plan } : body.agentId ? { agentId: body.agentId } : {},
+      );
+      if (result.repaired || result.defaultsRepaired) {
         logActivity(
           'PANGID',
           'memperbaiki routing usang',
-          `${result.repaired} agent diperbaiki dari pemeriksaan routing usang`,
+          plan
+            ? `${result.repaired} routing agent & ${result.defaultsRepaired} model default diperbaiki dari pratinjau perbaiki semua`
+            : body.agentId
+              ? `${AGENT_MAP_DB[body.agentId].name} diperbaiki dari pemeriksaan routing usang`
+              : `${result.repaired} routing agent & ${result.defaultsRepaired} model default diperbaiki dari pemeriksaan routing usang`,
           'system',
         );
       }

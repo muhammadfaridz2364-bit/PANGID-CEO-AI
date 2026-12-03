@@ -7,6 +7,7 @@ import {
   type AgentRoutingVersionSource,
   type StaleAgentModel,
   type StaleDefaultModel,
+  type StaleRepairPlan,
   type StaleRoutingReport,
 } from '../api';
 import { useStore } from '../store';
@@ -560,11 +561,19 @@ function RoutingRow({
   config,
   providers,
   stale,
+  confirmedLive,
+  onRepairStale,
+  repairingStale,
 }: {
   config: AgentConfig;
   providers: ProviderStatus[];
   /** Hasil "Periksa routing usang": model agent tidak ada di daftar live providernya. */
   stale?: StaleAgentModel;
+  /** Model agent ini sudah dipastikan ada di daftar live, walau daftar tersimpan belum memuatnya. */
+  confirmedLive?: boolean;
+  /** Perbaiki agent ini ke saran model live, seperti "Perbaiki semua". */
+  onRepairStale: () => void;
+  repairingStale?: boolean;
 }) {
   const { refresh, pushToast } = useStore();
   const [provider, setProvider] = useState<ProviderId | ''>(config.provider ?? '');
@@ -588,11 +597,15 @@ function RoutingRow({
   // Routing menggantung: provider sudah dihapus, atau model tidak ada lagi di daftar provider.
   // Ditandai sebelum dipakai agar kegagalan 404 tidak baru ketahuan saat tugas berjalan.
   const providerMissing = provider !== '' && !effectiveProvider;
-  const modelMissing = !!model && !!effectiveProvider && !effectiveProvider.models.includes(model);
-  const dangling = providerMissing || modelMissing;
-  // Bila routing sudah ditandai menggantung dari daftar tersimpan, badge itu yang dipakai agar
-  // satu masalah tidak memunculkan dua peringatan.
-  const staleModel = dangling ? undefined : stale;
+  // Daftar tersimpan adalah hasil deteksi terakhir dan bisa ketinggalan dari katalog API key ini,
+  // jadi model yang sudah dikonfirmasi ada di daftar live bukan routing menggantung.
+  const modelMissing =
+    !!model && !!effectiveProvider && !effectiveProvider.models.includes(model) && !confirmedLive;
+  // Routing usang dari daftar live didahulukan atas dugaan dari daftar tersimpan: model yang
+  // tidak ada di daftar tersimpan justru kasus utama routing usang. Provider yang sudah hilang
+  // tetap ditandai menggantung karena masalahnya berbeda.
+  const staleModel = providerMissing ? undefined : stale;
+  const dangling = providerMissing || (modelMissing && !staleModel);
 
   const save = async () => {
     setSaving(true);
@@ -612,23 +625,16 @@ function RoutingRow({
   };
 
   // Kosongkan model agar agent kembali ke default provider; provider ikut dikosongkan bila
-  // provider lama sudah tidak ada. Dipakai badge routing menggantung maupun routing usang.
-  const repair = async (
-    nextProvider: ProviderId | '',
-    nextTemperature: number,
-    source: AgentRoutingVersionSource = 'edit',
-  ) => {
+  // provider lama sudah tidak ada. Hanya untuk routing menggantung — routing usang diperbaiki ke
+  // model pengganti live supaya tidak jatuh ke model default yang mungkin ikut usang.
+  const repair = async (nextProvider: ProviderId | '', nextTemperature: number) => {
     setSaving(true);
     try {
-      await api.saveAgentConfig(
-        config.agentId as AgentId,
-        {
-          provider: nextProvider === '' ? null : nextProvider,
-          model: '',
-          temperature: nextTemperature,
-        },
-        source,
-      );
+      await api.saveAgentConfig(config.agentId as AgentId, {
+        provider: nextProvider === '' ? null : nextProvider,
+        model: '',
+        temperature: nextTemperature,
+      });
       await refresh();
       pushToast(`Routing ${agent.name} dikembalikan ke default provider.`, 'success');
     } catch (err) {
@@ -677,11 +683,14 @@ function RoutingRow({
         )}
         {staleModel && (
           <RoutingWarning
-            onRepair={() => void repair(config.provider ?? '', config.temperature, 'cleanup')}
-            disabled={saving}
+            onRepair={onRepairStale}
+            disabled={saving || repairingStale || !staleModel.suggestion}
           >
             Routing usang — model {staleModel.model} tidak ada lagi di daftar live {staleModel.providerLabel}.
             Tugas agent ini akan gagal saat model dipanggil.
+            {staleModel.suggestion
+              ? ` Perbaiki menggantinya ke ${staleModel.suggestion}.`
+              : ' Pilih model lain di kolom Model.'}
           </RoutingWarning>
         )}
         <div className="grid-3" style={{ gap: 8 }}>
@@ -915,10 +924,19 @@ export default function AISettings() {
   const [repairingDefault, setRepairingDefault] = useState<ProviderId | null>(null);
   const [staleRepairPreview, setStaleRepairPreview] = useState(false);
   const [repairingStaleAll, setRepairingStaleAll] = useState(false);
+  // Agent yang sedang diperbaiki lewat tombol "Perbaiki" di peringatan routing usang.
+  const [repairingStaleAgent, setRepairingStaleAgent] = useState<AgentId | null>(null);
   // Hasil uji model per agent di tabel pratinjau (kunci: agentId).
   const [modelTests, setModelTests] = useState<
     Record<string, { status: 'testing' | 'ok' | 'fail'; text: string; detail?: string }>
   >({});
+  // Hasil uji model pengganti di pratinjau perbaikan routing usang (kunci: `agent:<id>` /
+  // `default:<provider>`, sama dengan kunci item pratinjau).
+  const [staleRepairTests, setStaleRepairTests] = useState<
+    Record<string, { status: 'testing' | 'ok' | 'fail'; text: string; detail?: string }>
+  >({});
+  // Terapkan hanya pengganti yang sudah diuji dan berhasil, sehingga model yang gagal uji tidak ikut.
+  const [onlyTestedStaleRepairs, setOnlyTestedStaleRepairs] = useState(false);
   // Ringkasan routing dipakai sebagai dependensi: array config berubah identitas pada setiap
   // polling `/api/state`, dan itu memicu permintaan ulang terus-menerus tanpa perlu.
   const routingSignature = state
@@ -949,28 +967,81 @@ export default function AISettings() {
   useEffect(() => {
     setStaleReport(null);
     setStaleRepairPreview(false);
+    // Hasil uji mengacu ke pengganti dari pemeriksaan lama; jangan dipakai untuk paket baru.
+    setStaleRepairTests({});
   }, [healthSignature]);
   if (!state) return null;
   const active = state.providers.find((p) => p.isActive);
   const staleIssueCount = (staleReport?.stale.length ?? 0) + (staleReport?.staleDefaults.length ?? 0);
-  const staleRepairItems = staleReport
-    ? [
-        ...staleReport.stale.map((s) => ({
-          key: `agent:${s.agentId}`,
-          label: `${AGENTS.find((a) => a.id === s.agentId)?.name ?? s.agentId} · ${s.providerLabel} · ${s.model} → ${
-            s.suggestion || 'model default provider'
-          }`,
-        })),
-        ...staleReport.staleDefaults.flatMap((d) =>
-          d.agents.map((agentId) => ({
-            key: `default:${d.provider}:${agentId}`,
-            label: `${AGENTS.find((a) => a.id === agentId)?.name ?? agentId} · default ${d.providerLabel} (${d.model}) → ${
-              d.suggestion || 'model default provider'
-            }`,
-          })),
+  // Rencana yang ditampilkan di pratinjau dan dikirim apa adanya saat "Terapkan semua": paket yang
+  // diterapkan sama persis dengan yang disetujui, walau daftar live provider sudah berubah. Model
+  // default provider diganti di pengaturannya, jadi agent tanpa model sendiri tetap ikut default.
+  const staleRepairPlan: StaleRepairPlan = {
+    agents: (staleReport?.stale ?? [])
+      .filter((s) => s.suggestion)
+      .map((s) => ({ agentId: s.agentId, provider: s.provider, model: s.suggestion })),
+    defaults: (staleReport?.staleDefaults ?? [])
+      .filter((d) => d.suggestion)
+      .map((d) => ({ provider: d.provider, model: d.suggestion })),
+  };
+  const stalePlanSize = staleRepairPlan.agents.length + staleRepairPlan.defaults.length;
+  const staleRepairItems = [
+    ...staleRepairPlan.agents.map((repair) => {
+      const entry = staleReport?.stale.find((s) => s.agentId === repair.agentId);
+      return {
+        key: `agent:${repair.agentId}`,
+        provider: repair.provider,
+        model: repair.model,
+        label: `${AGENTS.find((a) => a.id === repair.agentId)?.name ?? repair.agentId} · ${
+          entry?.providerLabel ?? repair.provider
+        } · ${entry?.model ?? ''} → ${repair.model}`,
+      };
+    }),
+    ...staleRepairPlan.defaults.map((repair) => {
+      const entry = staleReport?.staleDefaults.find((d) => d.provider === repair.provider);
+      return {
+        key: `default:${repair.provider}`,
+        provider: repair.provider,
+        model: repair.model,
+        label: `Model default ${entry?.providerLabel ?? repair.provider} · ${entry?.model ?? ''} → ${
+          repair.model
+        } (${entry?.agents.length ?? 0} agent tetap mengikuti default)`,
+      };
+    }),
+  ];
+  // Paket yang akan dikirim: seluruh pratinjau, atau hanya pengganti yang lolos uji bila opsi itu
+  // dipilih. Uji hanya dijalankan untuk pengganti yang memang ditampilkan di pratinjau ini.
+  const staleRepairSelection: StaleRepairPlan = onlyTestedStaleRepairs
+    ? {
+        agents: staleRepairPlan.agents.filter(
+          (repair) => staleRepairTests[`agent:${repair.agentId}`]?.status === 'ok',
         ),
-      ]
-    : [];
+        defaults: staleRepairPlan.defaults.filter(
+          (repair) => staleRepairTests[`default:${repair.provider}`]?.status === 'ok',
+        ),
+      }
+    : staleRepairPlan;
+  const staleApplySize = staleRepairSelection.agents.length + staleRepairSelection.defaults.length;
+
+  // Uji satu model pengganti lewat endpoint yang sama dengan "Uji model" (tidak mengubah status
+  // provider maupun pesan error-nya).
+  const testStaleReplacement = async (key: string, providerId: ProviderId, replacement: string) => {
+    setStaleRepairTests((prev) => ({ ...prev, [key]: { status: 'testing', text: 'Menguji…' } }));
+    try {
+      const res = await api.testProviderModel(providerId, replacement);
+      setStaleRepairTests((prev) => ({
+        ...prev,
+        [key]: res.ok
+          ? { status: 'ok', text: `OK · ${res.latencyMs} ms`, detail: res.reply }
+          : { status: 'fail', text: 'Gagal', detail: res.error },
+      }));
+    } catch (err) {
+      setStaleRepairTests((prev) => ({
+        ...prev,
+        [key]: { status: 'fail', text: 'Gagal', detail: err instanceof Error ? err.message : String(err) },
+      }));
+    }
+  };
 
   const loadPreview = async (overwrite: boolean) => {
     if (!active) return;
@@ -1053,6 +1124,7 @@ export default function AISettings() {
       const done = [
         res.restored.length ? `${res.restored.length} agent dikembalikan` : '',
         res.reset.length ? `${res.reset.length} agent direset ke routing kosong (mengikuti provider default)` : '',
+        res.defaultsRestored.length ? `${res.defaultsRestored.length} model default provider dikembalikan` : '',
       ].filter(Boolean);
       if (!done.length) {
         pushToast(
@@ -1075,21 +1147,54 @@ export default function AISettings() {
   };
 
   const applyStaleRepair = async () => {
+    // Rencana dari pratinjau dikirim apa adanya; server tidak memeriksa ulang daftar live sehingga
+    // perubahan katalog provider sejak pratinjau tidak mengubah paket.
+    if (!staleApplySize) return;
     setRepairingStaleAll(true);
     try {
-      const res = await api.repairStaleRouting();
+      const res = await api.repairStaleRouting({ plan: staleRepairSelection });
       await refresh();
       setLastRun(res.run);
       setStaleRepairPreview(false);
       setStaleReport(null);
+      const parts = [
+        res.repaired ? `${res.repaired} routing agent diperbaiki` : '',
+        res.defaultsRepaired ? `${res.defaultsRepaired} model default provider diganti` : '',
+      ].filter(Boolean);
       pushToast(
-        `${res.repaired} routing usang diperbaiki${res.run ? ' · bisa dibatalkan sebagai satu paket' : ''}.`,
+        `${parts.join(' · ') || 'Tidak ada perubahan'}${res.run ? ' · bisa dibatalkan sebagai satu paket' : ''}.`,
         'success',
       );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setRepairingStaleAll(false);
+    }
+  };
+
+  // "Perbaiki" pada satu agent memakai saran live yang sama dengan "Perbaiki semua". Model lama
+  // tidak dikosongkan: agent tanpa model sendiri justru jatuh ke model default provider yang bisa
+  // ikut usang. Perubahannya tetap satu paket agar "Batalkan pencocokan ini" berlaku.
+  const repairStaleAgent = async (agentId: AgentId) => {
+    setRepairingStaleAgent(agentId);
+    try {
+      const res = await api.repairStaleRouting({ agentId });
+      await refresh();
+      setLastRun(res.run);
+      const name = AGENTS.find((agent) => agent.id === agentId)?.name ?? agentId;
+      const repair = res.repairs.find((row) => row.agentId === agentId);
+      if (!repair) {
+        pushToast(
+          `Belum ada model pengganti untuk ${name} di daftar live provider. Muat model provider lalu periksa ulang.`,
+          'info',
+        );
+        return;
+      }
+      pushToast(`Routing ${name} diperbaiki ke ${repair.model}.`, 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setRepairingStaleAgent(null);
     }
   };
 
@@ -1115,6 +1220,7 @@ export default function AISettings() {
     try {
       const res = await api.checkStaleRouting();
       setStaleReport(res);
+      setStaleRepairTests({});
       const unverified = res.unknown.length;
       const problems: string[] = [];
       if (res.stale.length) {
@@ -1278,16 +1384,23 @@ export default function AISettings() {
               onClick={() => setStaleRepairPreview((v) => !v)}
               disabled={repairingStaleAll}
             >
-              {staleRepairPreview ? 'Tutup pratinjau' : `Pratinjau perbaiki semua (${staleIssueCount})`}
+              {staleRepairPreview ? 'Tutup pratinjau' : `Pratinjau perbaiki semua (${stalePlanSize})`}
             </Btn>
             {staleRepairPreview && (
               <Btn
                 className="btn--sm"
                 variant="primary"
                 onClick={() => void applyStaleRepair()}
-                disabled={repairingStaleAll}
+                disabled={repairingStaleAll || !staleApplySize}
+                title={
+                  staleApplySize
+                    ? undefined
+                    : onlyTestedStaleRepairs
+                      ? 'Belum ada pengganti yang lolos uji. Uji model di pratinjau dulu.'
+                      : 'Tidak ada model pengganti di daftar live untuk routing usang yang terdeteksi.'
+                }
               >
-                {repairingStaleAll ? 'Memperbaiki…' : 'Terapkan semua'}
+                {repairingStaleAll ? 'Memperbaiki…' : onlyTestedStaleRepairs ? 'Terapkan yang lolos uji' : 'Terapkan semua'}
               </Btn>
             )}
           </div>
@@ -1295,10 +1408,39 @@ export default function AISettings() {
         {staleRepairPreview && (
           <div className="stack-sm" style={{ marginBottom: 12 }}>
             {staleRepairItems.map((item) => (
-              <p key={item.key} className="tiny" style={{ margin: 0 }}>
-                {item.label}
-              </p>
+              <div key={item.key} className="wrap-gap" style={{ alignItems: 'center' }}>
+                <span className="tiny" style={{ flex: '1 1 240px' }}>
+                  {item.label}
+                </span>
+                <Btn
+                  className="btn--sm"
+                  onClick={() => void testStaleReplacement(item.key, item.provider, item.model)}
+                  disabled={staleRepairTests[item.key]?.status === 'testing' || repairingStaleAll}
+                  title={`Uji ${item.model} tanpa mengubah status provider`}
+                >
+                  {staleRepairTests[item.key]?.status === 'testing' ? 'Menguji…' : 'Uji'}
+                </Btn>
+                {staleRepairTests[item.key] && staleRepairTests[item.key].status !== 'testing' && (
+                  <span
+                    className="tiny"
+                    title={staleRepairTests[item.key].detail}
+                    style={{ color: staleRepairTests[item.key].status === 'ok' ? '#3ef2a4' : '#ff5c6e' }}
+                  >
+                    {staleRepairTests[item.key].text}
+                  </span>
+                )}
+              </div>
             ))}
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={onlyTestedStaleRepairs}
+                disabled={repairingStaleAll}
+                onChange={(e) => setOnlyTestedStaleRepairs(e.target.checked)}
+              />
+              Terapkan hanya pengganti yang lolos uji
+              {onlyTestedStaleRepairs ? ` (${staleApplySize} dari ${stalePlanSize})` : ''}
+            </label>
             <p className="tiny muted" style={{ margin: 0 }}>
               Setiap perubahan dicatat sebagai satu paket dan bisa dibatalkan lewat "Batalkan pencocokan ini".
             </p>
@@ -1307,7 +1449,7 @@ export default function AISettings() {
         {lastRun && lastRun.applicable > 0 && (
           <div className="wrap-gap" style={{ alignItems: 'center', marginBottom: 12 }}>
             <span className="tiny muted">
-              Pencocokan terakhir {formatRoutingDate(lastRun.savedAt)} · {lastRun.applicable} agent bisa dibatalkan
+              Pencocokan terakhir {formatRoutingDate(lastRun.savedAt)} · {lastRun.applicable} perubahan bisa dibatalkan
               {lastRun.total > lastRun.applicable ? ` · ${lastRun.total - lastRun.applicable} sudah berubah` : ''}
             </span>
             <Btn className="btn--sm" onClick={() => void undoMatch()} disabled={undoing || matching}>
@@ -1322,6 +1464,9 @@ export default function AISettings() {
               config={c}
               providers={state.providers}
               stale={staleReport?.stale.find((s) => s.agentId === c.agentId)}
+              confirmedLive={staleReport?.confirmed.some((entry) => entry.agentId === c.agentId)}
+              repairingStale={repairingStaleAgent === c.agentId}
+              onRepairStale={() => void repairStaleAgent(c.agentId)}
             />
           ))}
         </div>
